@@ -1,4 +1,3 @@
-
 const std = @import("std");
 const vec = @import("vec.zig");
 const index = @import("index.zig");
@@ -28,13 +27,11 @@ pub fn main(init: std.process.Init) !void {
 
     const nthreads = std.Thread.getCpuCount() catch 4;
 
-    var stderr_buf: [256]u8 = undefined;
     const log = struct {
         fn p(comptime fmt: []const u8, args: anytype) void {
             std.debug.print(fmt, args);
         }
     }.p;
-    _ = &stderr_buf;
 
     log("reading {s} ...\n", .{input});
     const data = try std.Io.Dir.cwd().readFileAlloc(io, input, gpa, .limited(1 << 32));
@@ -55,6 +52,7 @@ pub fn main(init: std.process.Init) !void {
     log("parsed {d} reference vectors\n", .{n});
     if (n == 0) return error.NoData;
     if (k > n) k = n;
+    if (k > index.MAX_K) k = index.MAX_K;
     k = (k / vec.BLOCK) * vec.BLOCK;
     if (k == 0) k = vec.BLOCK;
 
@@ -102,33 +100,19 @@ pub fn main(init: std.process.Init) !void {
     for (0..n) |i| {
         const c = assign[i];
         const p = pos[c];
-        out_vecs[p] = vecs.items[i];
-        out_lbl[p] = labels.items[i];
+
         out_orig[p] = @intCast(i);
         pos[c] += 1;
     }
 
-    const bbox_min = try gpa.alloc(Vec, k);
-    defer gpa.free(bbox_min);
-    const bbox_max = try gpa.alloc(Vec, k);
-    defer gpa.free(bbox_max);
     for (0..k) |c| {
         const lo = cluster_off[c];
         const hi = cluster_off[c + 1];
-        var mn: Vec = [_]i16{0} ** LANES;
-        var mx: Vec = [_]i16{0} ** LANES;
-        if (hi > lo) {
-            mn = out_vecs[lo];
-            mx = out_vecs[lo];
-            for (lo + 1..hi) |i| {
-                for (0..LANES) |d| {
-                    mn[d] = @min(mn[d], out_vecs[i][d]);
-                    mx[d] = @max(mx[d], out_vecs[i][d]);
-                }
-            }
+        partitionIds(out_orig[lo..hi], vecs.items);
+        for (lo..hi) |i| {
+            out_vecs[i] = vecs.items[out_orig[i]];
+            out_lbl[i] = labels.items[out_orig[i]];
         }
-        bbox_min[c] = mn;
-        bbox_max[c] = mx;
     }
 
     var max_cluster: usize = 0;
@@ -139,20 +123,53 @@ pub fn main(init: std.process.Init) !void {
         if (sz == 0) empty += 1;
     }
     log("clusters: max={d} empty={d} avg={d}\n", .{ max_cluster, empty, n / k });
+    if (max_cluster > index.max_leaves * index.leaf_blocks * vec.BLOCK) return error.ClusterTooLarge;
 
-    log("building pair-SoA blocks ...\n", .{});
-    var soa = try index.buildSoA(gpa, k, centroids, cluster_off, out_vecs, out_lbl, out_orig);
-    defer soa.deinit(gpa);
-    log("n_pad={d} (+{d} sentinel pad lanes)\n", .{ soa.n_pad, soa.n_pad - n });
+    log("packing blocks ...\n", .{});
+    var packed_index = try index.packClusters(gpa, cluster_off, out_vecs, out_lbl, out_orig);
+    defer packed_index.deinit(gpa);
+    log("blocks={d} (+{d} pad lanes)\n", .{ packed_index.blocks.len, packed_index.blocks.len * vec.BLOCK - n });
 
     log("writing {s} ...\n", .{output});
     var file = try std.Io.Dir.cwd().createFile(io, output, .{});
     defer file.close(io);
     var wbuf: [1 << 20]u8 = undefined;
     var fw = file.writer(io, &wbuf);
-    try index.write(&fw.interface, n, k, soa.n_pad, centroids, soa.centroid_blocks, bbox_min, bbox_max, soa.block_off, soa.vector_blocks, soa.labels, soa.orig);
+    try index.write(&fw.interface, n, k, centroids, packed_index.block_off, packed_index.blocks);
     try fw.interface.flush();
     log("done.\n", .{});
+}
+
+fn partitionIds(ids: []u32, vectors: []const Vec) void {
+    const leaf = index.leaf_blocks * vec.BLOCK;
+    if (ids.len <= leaf) return;
+    var sums: @Vector(LANES, i64) = @splat(0);
+    var squares: @Vector(LANES, i64) = @splat(0);
+    for (ids) |id| {
+        const v: @Vector(LANES, i16) = vectors[id];
+        const wide: @Vector(LANES, i64) = v;
+        sums += wide;
+        squares += wide * wide;
+    }
+    const n: @Vector(LANES, f64) = @splat(@floatFromInt(ids.len));
+    const totals: @Vector(LANES, f64) = @floatFromInt(sums);
+    const spread: [LANES]f64 = @as(@Vector(LANES, f64), @floatFromInt(squares)) * n - totals * totals;
+    var axis: usize = 0;
+    for (1..vec.DIM) |d| {
+        if (spread[d] > spread[axis]) axis = d;
+    }
+    const Order = struct {
+        data: []const Vec,
+        axis: usize,
+
+        fn less(self: @This(), a: u32, b: u32) bool {
+            return self.data[a][self.axis] < self.data[b][self.axis];
+        }
+    };
+    std.mem.sortUnstable(u32, ids, Order{ .data = vectors, .axis = axis }, Order.less);
+    const mid = ((ids.len + leaf - 1) / (2 * leaf)) * leaf;
+    partitionIds(ids[0..mid], vectors);
+    partitionIds(ids[mid..], vectors);
 }
 
 fn parseRefs(data: []const u8, vecs: *std.ArrayList(Vec), labels: *std.ArrayList(u8), gpa: std.mem.Allocator) !void {
@@ -163,6 +180,8 @@ fn parseRefs(data: []const u8, vecs: *std.ArrayList(Vec), labels: *std.ArrayList
         var v: Vec = [_]i16{0} ** LANES;
         for (0..vec.DIM) |d| {
             v[d] = parseFixed(data, &q);
+            if (v[d] > 10000 or v[d] < (if (d == 5 or d == 6) vec.SENTINEL else @as(i16, 0)))
+                return error.OutOfRange;
             while (q < data.len and isWs(data[q])) q += 1;
             if (q < data.len and data[q] == ',') q += 1;
         }
@@ -314,5 +333,22 @@ fn parNearest(items: []const Vec, centroids: []const Vec, out: []u32, nthreads: 
     }
     for (threads) |maybe| {
         if (maybe) |th| th.join();
+    }
+}
+
+test "partition keeps every id and separates a partial leaf" {
+    const leaf = index.leaf_blocks * vec.BLOCK;
+    var vectors: [2 * leaf + 1]Vec = @splat(@splat(0));
+    var ids: [vectors.len]u32 = undefined;
+    for (&vectors, &ids, 0..) |*v, *id, i| {
+        v[7] = @intCast(i);
+        id.* = @intCast(vectors.len - 1 - i);
+    }
+    partitionIds(&ids, &vectors);
+    var seen: [vectors.len]bool = @splat(false);
+    for (ids, 0..) |id, i| {
+        try std.testing.expectEqual(i / leaf, id / leaf);
+        try std.testing.expect(!seen[id]);
+        seen[id] = true;
     }
 }

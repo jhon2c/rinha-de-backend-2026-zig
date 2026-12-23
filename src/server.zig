@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const linux = std.os.linux;
 const posix = std.posix;
 
@@ -7,6 +6,7 @@ const vec = @import("vec.zig");
 const index = @import("index.zig");
 const knn = @import("knn.zig");
 const json = @import("json.zig");
+const http = @import("http.zig");
 const fdpass = @import("fdpass.zig");
 
 const TCP_NODELAY = 1;
@@ -21,7 +21,7 @@ const EpollParams = extern struct {
 };
 
 var g_index: index.Index = undefined;
-var g_seed: usize = 12;
+var g_seed: usize = 1;
 var g_busy_us: u32 = 50;
 var g_epoll_timeout_us: i64 = 1000;
 
@@ -39,22 +39,7 @@ pub fn main(init: std.process.Init) !void {
     if (it.next()) |s| g_busy_us = try std.fmt.parseInt(u32, s, 10);
     if (it.next()) |s| g_epoll_timeout_us = try std.fmt.parseInt(i64, s, 10);
 
-    var file = try std.Io.Dir.cwd().openFile(io, idx_path, .{});
-    const st = try file.stat(io);
-    const size: usize = @intCast(st.size);
-    const page = std.heap.pageSize();
-    const mapped = try posix.mmap(
-        null,
-        std.mem.alignForward(usize, size, page),
-        .{ .READ = true },
-        .{ .TYPE = .PRIVATE },
-        file.handle,
-        0,
-    );
-    file.close(io);
-    g_index = try index.Index.load(mapped);
-    try g_index.buildClusterStats(gpa);
-    warmIndex();
+    g_index = try loadIndex(io, idx_path);
     _ = linux.mlockall(.{ .CURRENT = true, .FUTURE = true });
     warmupQueries(io, 900);
 
@@ -75,6 +60,51 @@ pub fn main(init: std.process.Init) !void {
         }
         worker(lfd);
     }
+}
+
+const HUGE_PAGE: usize = 2 << 20;
+const DERIVED_RESERVE: usize = 16 << 20;
+
+fn loadIndex(io: std.Io, path: []const u8) !index.Index {
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    const size: usize = @intCast((try file.stat(io)).size);
+    const data_len = std.mem.alignForward(usize, size, 64);
+    const want = std.mem.alignForward(usize, data_len + data_len / 4 + DERIVED_RESERVE, HUGE_PAGE);
+    const mapping = try posix.mmap(
+        null,
+        want + HUGE_PAGE,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    const skew = std.mem.alignForward(usize, @intFromPtr(mapping.ptr), HUGE_PAGE) - @intFromPtr(mapping.ptr);
+    if (skew != 0) posix.munmap(@alignCast(mapping[0..skew]));
+    posix.munmap(@alignCast(mapping[skew + want ..]));
+    const region: []align(HUGE_PAGE) u8 = @alignCast(mapping[skew..][0..want]);
+    _ = linux.madvise(region.ptr, region.len, linux.MADV.HUGEPAGE);
+
+    var off: usize = 0;
+    while (off < size) {
+        const r = linux.read(file.handle, region.ptr + off, size - off);
+        switch (linux.errno(r)) {
+            .SUCCESS => {
+                if (r == 0) return error.IndexTruncated;
+                off += r;
+            },
+            .INTR => continue,
+            else => return error.IndexRead,
+        }
+    }
+    _ = linux.fadvise(file.handle, 0, 0, linux.POSIX_FADV.DONTNEED);
+
+    var idx = try index.Index.load(region[0..size]);
+    var derived = std.heap.FixedBufferAllocator.init(region[data_len..]);
+    try idx.build(derived.allocator());
+    const used = std.mem.alignForward(usize, data_len + derived.end_index, std.heap.pageSize());
+    if (used < region.len) posix.munmap(@alignCast(region[used..]));
+    return idx;
 }
 
 fn ignoreSigpipe() void {
@@ -229,17 +259,14 @@ fn handleClient(fd: i32) void {
     var off: usize = 0;
     while (true) {
         const view = conn.buf[off..conn.len];
-        const he = headerEnd(view) orelse break;
-        const req = parseHead(view[0..he]);
-        var body_len: usize = 0;
-        if (req.is_post) body_len = contentLength(view[0..he]) orelse 0;
-        const total = he + body_len;
+        const head = http.parse(view) orelse break;
+        const total = head.len + head.body_len;
         if (view.len < total) break;
 
-        const resp = route(req, view[he..total]);
+        const resp = route(head, view[head.len..total]);
         if (!writeAllFd(fd, resp)) return closeClient(fd);
         off += total;
-        if (!req.keep_alive) return closeClient(fd);
+        if (!head.keep_alive) return closeClient(fd);
     }
 
     if (off > 0) {
@@ -278,40 +305,28 @@ fn warmupQueries(io: std.Io, ms: i64) void {
     const limit_ns: i128 = @as(i128, ms) * 1_000_000;
     var rng: u64 = 0x9E3779B97F4A7C15;
     var n: usize = 0;
+    var sink: usize = 0;
     while (true) {
         n += 1;
         if (n & 255 == 0) {
             const now = std.Io.Clock.now(.awake, io);
             if (now.nanoseconds - t0.nanoseconds > limit_ns) break;
         }
-        var qv: vec.Vec = undefined;
-        for (0..vec.LANES) |i| {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            qv[i] = @intCast((rng >> 16) % 10001);
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        const block = &g_index.blocks[@intCast((rng >> 24) % g_index.blocks.len)];
+        const lane: usize = @intCast((rng >> 8) & 7);
+        if (block.id[lane] == vec.PAD_ID) continue;
+        var qv = vec.unpackLane(block, lane);
+        for ([_]usize{ 0, 2, 7 }, 0..) |d, i| {
+            const jitter = @as(i32, @intCast((rng >> @intCast(32 + 9 * i)) & 511)) - 256;
+            qv[d] = @intCast(std.math.clamp(@as(i32, qv[d]) + jitter, 0, 10000));
         }
-        const top = knn.searchExact(&g_index, &qv, g_seed);
-        std.mem.doNotOptimizeAway(top.dist[0]);
+        if (rng & 1 != 0 and qv[5] != vec.SENTINEL) qv[5] = 10000;
+        sink +%= knn.classify(&g_index, &qv, g_seed);
     }
-}
-
-fn warmIndex() void {
-    var sum: usize = 0;
-    touch(std.mem.sliceAsBytes(g_index.centroids), &sum);
-    touch(std.mem.sliceAsBytes(g_index.centroid_blocks), &sum);
-    touch(std.mem.sliceAsBytes(g_index.bbox_min), &sum);
-    touch(std.mem.sliceAsBytes(g_index.bbox_max), &sum);
-    touch(std.mem.sliceAsBytes(g_index.block_off), &sum);
-    touch(std.mem.sliceAsBytes(g_index.vector_blocks), &sum);
-    touch(g_index.labels, &sum);
-    touch(std.mem.sliceAsBytes(g_index.orig), &sum);
-    std.mem.doNotOptimizeAway(sum);
-}
-
-fn touch(bytes: []const u8, sum: *usize) void {
-    var i: usize = 0;
-    while (i < bytes.len) : (i += 4096) sum.* +%= bytes[i];
+    std.mem.doNotOptimizeAway(sink);
 }
 
 fn listenSocket(port: u16) !i32 {
@@ -366,114 +381,36 @@ fn writeAll(fd: i32, data: []const u8) bool {
     return true;
 }
 
-const Req = struct { is_post: bool, target_ok: bool, keep_alive: bool };
-
 fn handleConn(cfd: i32) void {
     var buf: [16 * 1024]u8 = undefined;
     var len: usize = 0;
 
     while (true) {
-        var he = headerEnd(buf[0..len]);
-        while (he == null) {
+        var head = http.parse(buf[0..len]);
+        while (head == null or len < head.?.len + head.?.body_len) {
             if (len == buf.len) return;
             const r = readSome(cfd, buf[len..]);
             if (r == 0) return;
             len += r;
-            he = headerEnd(buf[0..len]);
+            head = http.parse(buf[0..len]);
         }
-        const head_len = he.?;
-        const head = buf[0..head_len];
+        const total = head.?.len + head.?.body_len;
 
-        const req = parseHead(head);
-        var body_len: usize = 0;
-        if (req.is_post) body_len = contentLength(head) orelse 0;
-        const total = head_len + body_len;
-
-        while (len < total) {
-            if (len == buf.len) return;
-            const r = readSome(cfd, buf[len..]);
-            if (r == 0) return;
-            len += r;
-        }
-
-        const resp = route(req, buf[head_len..total]);
+        const resp = route(head.?, buf[head.?.len..total]);
         if (!writeAll(cfd, resp)) return;
 
         const leftover = len - total;
         if (leftover > 0) std.mem.copyForwards(u8, buf[0..leftover], buf[total..len]);
         len = leftover;
 
-        if (!req.keep_alive) return;
+        if (!head.?.keep_alive) return;
     }
 }
 
-fn route(req: Req, body: []const u8) []const u8 {
-    if (req.is_post and req.target_ok) {
-        const q = json.parseToVector(body) catch return responses[0];
-        const top = knn.searchExact(&g_index, &q, g_seed);
-        return responses[top.fraudCount()];
-    }
-    if (!req.is_post and req.target_ok) return ready_response;
-
-    return responses[0];
-}
-
-fn headerEnd(b: []const u8) ?usize {
-    if (b.len < 4) return null;
-    return if (std.mem.indexOf(u8, b, "\r\n\r\n")) |i| i + 4 else null;
-}
-
-fn parseHead(head: []const u8) Req {
-    const line_end = std.mem.indexOfScalar(u8, head, '\r') orelse head.len;
-    const line = head[0..line_end];
-    const is_post = std.mem.startsWith(u8, line, "POST");
-
-    const target_ok = true;
-
-    const keep_alive = !containsCi(head, "connection: close");
-    return .{ .is_post = is_post, .target_ok = target_ok, .keep_alive = keep_alive };
-}
-
-fn contentLength(head: []const u8) ?usize {
-    const pos = indexOfCi(head, "content-length:") orelse return null;
-    var i = pos + "content-length:".len;
-    while (i < head.len and (head[i] == ' ' or head[i] == '\t')) i += 1;
-    var v: usize = 0;
-    var any = false;
-    while (i < head.len and head[i] >= '0' and head[i] <= '9') : (i += 1) {
-        v = v * 10 + (head[i] - '0');
-        any = true;
-    }
-    return if (any) v else null;
-}
-
-fn lower(c: u8) u8 {
-    return if (c >= 'A' and c <= 'Z') c + 32 else c;
-}
-
-fn indexOfCi(hay: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0 or hay.len < needle.len) return null;
-    var i: usize = 0;
-    while (i + needle.len <= hay.len) : (i += 1) {
-        var j: usize = 0;
-        while (j < needle.len) : (j += 1) {
-            if (lower(hay[i + j]) != needle[j]) break;
-        }
-        if (j == needle.len) return i;
-    }
-    return null;
-}
-
-fn containsCi(hay: []const u8, needle: []const u8) bool {
-    return indexOfCi(hay, needle) != null;
-}
-
-fn envU16(_: []const u8, default: u16) u16 {
-    return default;
-}
-
-fn envUsize(_: []const u8, default: usize) usize {
-    return default;
+fn route(head: http.Head, body: []const u8) []const u8 {
+    if (!head.is_post) return ready_response;
+    const q = json.parseToVector(body) catch return responses[0];
+    return responses[knn.classify(&g_index, &q, g_seed)];
 }
 
 const responses = blk: {
