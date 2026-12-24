@@ -163,7 +163,9 @@ fn partitionIds(ids: []u32, vectors: []const Vec) void {
         axis: usize,
 
         fn less(self: @This(), a: u32, b: u32) bool {
-            return self.data[a][self.axis] < self.data[b][self.axis];
+            const x = self.data[a][self.axis];
+            const y = self.data[b][self.axis];
+            return x < y or (x == y and a < b);
         }
     };
     std.mem.sortUnstable(u32, ids, Order{ .data = vectors, .axis = axis }, Order.less);
