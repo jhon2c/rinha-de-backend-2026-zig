@@ -43,11 +43,11 @@ docker buildx build --platform linux/amd64 -t <registry>/<image>:latest --push .
 
 ## Measure search performance
 
-Use Zig 0.16.0 and the challenge's generated `test-data.json`. The index
+Use Zig 0.17.1 and the challenge's generated `test-data.json`. The index
 format is v5; rebuild any older `index.bin`.
 
 ```sh
-zig build preprocessor bench -Doptimize=ReleaseFast
+zig build preprocessor bench -Doptimize=fast
 mkdir -p data
 gunzip -c resources/references.json.gz > data/references.json
 zig-out/bin/preprocessor data/references.json data/index.bin 2560 200000 15

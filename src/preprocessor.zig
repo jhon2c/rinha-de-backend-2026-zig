@@ -179,7 +179,7 @@ fn parseRefs(data: []const u8, vecs: *std.ArrayList(Vec), labels: *std.ArrayList
     while (true) {
         const vstart = std.mem.indexOfScalarPos(u8, data, p + 1, '[') orelse break;
         var q = vstart + 1;
-        var v: Vec = [_]i16{0} ** LANES;
+        var v: Vec = @splat(0);
         for (0..vec.DIM) |d| {
             v[d] = parseFixed(data, &q);
             if (v[d] > 10000 or v[d] < (if (d == 5 or d == 6) vec.SENTINEL else @as(i16, 0)))
@@ -284,7 +284,7 @@ fn updateCentroids(centroids: []Vec, sample: []const Vec, assign: []const u32) v
     defer std.heap.page_allocator.free(sum);
     var cnt = std.heap.page_allocator.alloc(u64, k) catch unreachable;
     defer std.heap.page_allocator.free(cnt);
-    for (sum) |*s| s.* = [_]i64{0} ** LANES;
+    for (sum) |*s| s.* = @splat(0);
     @memset(cnt, 0);
 
     for (sample, 0..) |*s, i| {

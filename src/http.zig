@@ -22,7 +22,7 @@ pub fn parse(buf: []const u8) ?Head {
         if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
             head.body_len = decimal(line["content-length:".len..]);
         } else if (std.ascii.startsWithIgnoreCase(line, "connection:")) {
-            head.keep_alive = std.ascii.indexOfIgnoreCase(line, "close") == null;
+            head.keep_alive = std.ascii.findIgnoreCase(line, "close") == null;
         }
     }
     return null;

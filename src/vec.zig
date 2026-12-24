@@ -44,7 +44,7 @@ fn q(v: f64) i16 {
 }
 
 pub fn buildVector(f: Fields) Vec {
-    var out: Vec = [_]i16{0} ** LANES;
+    var out: Vec = @splat(0);
     out[0] = q(f.amount / MAX_AMOUNT);
     out[1] = q(f.installments / MAX_INSTALLMENTS);
     out[2] = q((f.amount / f.avg_amount) / AMOUNT_VS_AVG_RATIO);
@@ -153,26 +153,22 @@ pub const EMPTY_KEY: u64 = std.math.maxInt(u64);
 pub const MAX_DIST: i32 = std.math.maxInt(i32);
 
 pub const Block = extern struct {
-    pair: [PAIRS]I32x8 align(64),
+    pair: [PAIRS][2 * BLOCK]i16 align(64),
     id: [BLOCK]u32,
 };
 
 pub const Bounds8 = extern struct {
-    mn: [PAIRS]I16x16 align(64),
-    mx: [PAIRS]I16x16,
+    mn: [PAIRS][2 * BLOCK]i16 align(64),
+    mx: [PAIRS][2 * BLOCK]i16,
     count: [2][BLOCK]u8,
     has: [2]u8,
 
     pub fn set(self: *Bounds8, lane: usize, mn: *const Vec, mx: *const Vec, legit: usize, frauds: usize) void {
         inline for (0..PAIRS) |p| {
-            var lo: [2 * BLOCK]i16 = self.mn[p];
-            var hi: [2 * BLOCK]i16 = self.mx[p];
-            lo[2 * lane] = mn[2 * p];
-            lo[2 * lane + 1] = mn[2 * p + 1];
-            hi[2 * lane] = mx[2 * p];
-            hi[2 * lane + 1] = mx[2 * p + 1];
-            self.mn[p] = lo;
-            self.mx[p] = hi;
+            self.mn[p][2 * lane] = mn[2 * p];
+            self.mn[p][2 * lane + 1] = mn[2 * p + 1];
+            self.mx[p][2 * lane] = mx[2 * p];
+            self.mx[p][2 * lane + 1] = mx[2 * p + 1];
         }
         const bit = @as(u8, 1) << @intCast(lane);
         self.count[0][lane] = @intCast(@min(legit, 255));
@@ -189,7 +185,7 @@ comptime {
 
 const has_avx2 = builtin.cpu.arch == .x86_64 and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
-const use_asm = has_avx2 and builtin.mode != .Debug;
+const use_asm = has_avx2 and builtin.mode != .debug;
 
 pub inline fn refId(orig: u32, label: u8) u32 {
     return (orig << 1) | label;
@@ -217,7 +213,7 @@ pub inline fn packQuery(query: *const Vec) Query {
 pub inline fn dist8(block: *const Block, qp: *const Query) I32x8 {
     var acc: I32x8 = @splat(0);
     inline for (0..PAIRS) |p| {
-        const diff: I16x16 = @as(I16x16, @bitCast(block.pair[p])) -% @as(I16x16, @bitCast(qp[p]));
+        const diff: I16x16 = @as(I16x16, block.pair[p]) -% @as(I16x16, @bitCast(qp[p]));
         acc +%= madd(diff);
     }
     return acc;
@@ -228,7 +224,9 @@ pub inline fn lowerBound8(bounds: *const Bounds8, qp: *const Query) I32x8 {
     const zero: I16x16 = @splat(0);
     inline for (0..PAIRS) |p| {
         const point: I16x16 = @bitCast(qp[p]);
-        acc +%= madd(@max(bounds.mn[p] -% point, point -% bounds.mx[p], zero));
+        const mn: I16x16 = bounds.mn[p];
+        const mx: I16x16 = bounds.mx[p];
+        acc +%= madd(@max(mn -% point, point -% mx, zero));
     }
     return acc;
 }
@@ -238,12 +236,10 @@ pub inline fn withinMask(d: I32x8, limit: i32) u8 {
 }
 
 pub inline fn unpackLane(block: *const Block, j: usize) Vec {
-    var v: Vec = [_]i16{0} ** LANES;
+    var v: Vec = @splat(0);
     inline for (0..PAIRS) |p| {
-        const lanes: [BLOCK]i32 = block.pair[p];
-        const word: u32 = @bitCast(lanes[j]);
-        v[2 * p] = @bitCast(@as(u16, @truncate(word)));
-        v[2 * p + 1] = @bitCast(@as(u16, @truncate(word >> 16)));
+        v[2 * p] = block.pair[p][2 * j];
+        v[2 * p + 1] = block.pair[p][2 * j + 1];
     }
     return v;
 }
@@ -251,13 +247,10 @@ pub inline fn unpackLane(block: *const Block, j: usize) Vec {
 pub fn packBlock(vecs: *const [BLOCK]Vec, ids: *const [BLOCK]u32) Block {
     var b: Block = undefined;
     inline for (0..PAIRS) |p| {
-        var lane: [BLOCK]i32 = undefined;
         for (0..BLOCK) |j| {
-            const lo: u32 = @as(u16, @bitCast(vecs[j][2 * p]));
-            const hi: u32 = @as(u16, @bitCast(vecs[j][2 * p + 1]));
-            lane[j] = @bitCast(lo | (hi << 16));
+            b.pair[p][2 * j] = vecs[j][2 * p];
+            b.pair[p][2 * j + 1] = vecs[j][2 * p + 1];
         }
-        b.pair[p] = lane;
     }
     b.id = ids.*;
     return b;
@@ -302,8 +295,8 @@ pub const Top3 = struct {
 };
 
 test "sqdist + Top5 tie-break by lower index" {
-    var a: Vec = [_]i16{0} ** LANES;
-    var b: Vec = [_]i16{0} ** LANES;
+    var a: Vec = @splat(0);
+    var b: Vec = @splat(0);
     a[0] = 10000;
     b[0] = 9997;
     try std.testing.expectEqual(@as(i64, 9), sqdist(&a, &b));
@@ -335,7 +328,7 @@ test "pack/unpack round-trips and dist8 matches sqdist" {
         try std.testing.expectEqual(vecs[j], unpackLane(&blk, j));
     }
 
-    var qv: Vec = [_]i16{0} ** LANES;
+    var qv: Vec = @splat(0);
     for (0..DIM) |d| qv[d] = @intCast(rng.intRangeAtMost(i32, 0, 10000));
     const qp = packQuery(&qv);
     const d8: [BLOCK]i32 = dist8(&blk, &qp);

@@ -16,7 +16,7 @@ pub const Header = extern struct {
     dim: u32 = vec.DIM,
     lanes: u32 = vec.LANES,
     n_pad: u32,
-    _reserved: [36]u8 = [_]u8{0} ** 36,
+    _reserved: [36]u8 = @splat(0),
 };
 
 comptime {
@@ -62,7 +62,7 @@ pub const leaf_blocks: usize = 4;
 pub const max_leaves: usize = 1024;
 
 pub const PAD_VEC: Vec = blk: {
-    var v: Vec = [_]i16{0} ** vec.LANES;
+    var v: Vec = @splat(0);
     for (0..vec.DIM) |d| v[d] = if (d == 5 or d == 6) 0 else 11000;
     break :blk v;
 };
@@ -292,7 +292,7 @@ pub fn write(
 fn emit(w: *std.Io.Writer, cur: usize, next: usize, bytes: []const u8) !usize {
     try w.writeAll(bytes);
     var pad = next - (cur + bytes.len);
-    const zeros = [_]u8{0} ** 64;
+    const zeros: [64]u8 = @splat(0);
     while (pad > 0) {
         const chunk = @min(pad, zeros.len);
         try w.writeAll(zeros[0..chunk]);
