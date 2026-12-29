@@ -115,39 +115,37 @@ fn scanCluster(idx: *const Index, qp: *const Query, c: u32, top: *Top5) void {
     var keys: [index.max_leaves]u64 = undefined;
     var n = collectLeaves(idx, qp, c, 3, top.worstDist(), &keys);
     if (n == 0) return;
-    var i: usize = 0;
     if (top.key[vec.K - 1] == vec.EMPTY_KEY) {
-        var nearest: usize = 0;
-        for (keys[1..n], 1..) |key, j| {
-            if (key < keys[nearest]) nearest = j;
-        }
-        std.mem.swap(u64, &keys[0], &keys[nearest]);
-        tally("seed_blocks", leafLen(keys[0]));
-        scanRange(idx.blocks, qp, leafStart(keys[0]), leafStart(keys[0]) + leafLen(keys[0]), top);
+        // Seed the cutoff with the nearest leaf. Leaf keys include their
+        // block offset, so only this exact leaf is excluded on distance ties.
+        const nearest = std.mem.min(u64, keys[0..n]);
+        tally("seed_blocks", leafLen(nearest));
+        scanRange(idx.blocks, qp, leafStart(nearest), leafStart(nearest) + leafLen(nearest), top);
         const worst = top.worstDist();
-        var kept: usize = 1;
-        for (keys[1..n]) |key| {
+        var kept: usize = 0;
+        for (keys[0..n]) |key| {
             keys[kept] = key;
-            kept += @intFromBool(vec.keyDist(key) <= worst);
+            kept += @intFromBool(key != nearest and vec.keyDist(key) <= worst);
         }
         n = kept;
-        i = 1;
     }
-    sortKeys(keys[i..n]);
-    if (i < n) prefetchLeaf(idx, keys[i]);
-    while (i < n) : (i += 1) {
-        const key = keys[i];
-        if (vec.keyDist(key) > top.worstDist()) break;
-        if (i + 1 < n) prefetchLeaf(idx, keys[i + 1]);
+    // Keep spatial order. The cutoff can only shrink as we scan.
+    for (keys[0..n], 0..) |key, i| {
+        if (i + 1 < n and vec.keyDist(keys[i + 1]) <= top.worstDist()) prefetchLeaf(idx, keys[i + 1]);
+        if (vec.keyDist(key) > top.worstDist()) continue;
         tally("seed_blocks", leafLen(key));
         scanRange(idx.blocks, qp, leafStart(key), leafStart(key) + leafLen(key), top);
     }
 }
 
 fn selectClusters(blocks: []const Block, qp: *const Query, out: []u64) usize {
+    tally("centroid_blocks", blocks.len);
+    if (out.len == 1) {
+        out[0] = vec.nearestKey(blocks, qp);
+        return @intFromBool(out[0] != vec.EMPTY_KEY);
+    }
     @memset(out, vec.EMPTY_KEY);
     const last = out.len - 1;
-    tally("centroid_blocks", blocks.len);
     for (blocks) |*block| {
         const d8 = vec.dist8(block, qp);
         var mask = vec.withinMask(d8, vec.keyDist(out[last]));

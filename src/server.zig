@@ -148,10 +148,24 @@ fn runEpoll(gpa: std.mem.Allocator, ctrl_path: [:0]const u8) !void {
 
     var events: [EPOLL_EVENTS]linux.epoll_event = undefined;
     const ts = linux.timespec{ .sec = @divTrunc(g_epoll_timeout_us, 1_000_000), .nsec = @mod(g_epoll_timeout_us, 1_000_000) * 1000 };
+    // epoll_wait takes milliseconds. Round up so sub-ms waits never become busy polls.
+    const timeout_ms: i32 = @intCast(std.math.clamp(@divTrunc(g_epoll_timeout_us +| 999, 1000), 0, std.math.maxInt(i32)));
+    var use_pwait2 = true;
     while (true) {
-        const n_u = linux.syscall6(.epoll_pwait2, @as(usize, @bitCast(@as(isize, g_ep))), @intFromPtr(&events), events.len, @intFromPtr(&ts), 0, 8);
-        if (linux.errno(n_u) != .SUCCESS) continue;
-        const n: usize = @intCast(n_u);
+        const n = if (use_pwait2)
+            linux.syscall6(.epoll_pwait2, @as(usize, @bitCast(@as(isize, g_ep))), @intFromPtr(&events), events.len, @intFromPtr(&ts), 0, 8)
+        else
+            linux.epoll_wait(g_ep, &events, events.len, timeout_ms);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            .NOSYS => {
+                if (!use_pwait2) return error.Epoll;
+                use_pwait2 = false;
+                continue;
+            },
+            else => return error.Epoll,
+        }
         for (events[0..n]) |ev| {
             const fd = ev.data.fd;
             if (fd == ufd) {
@@ -257,7 +271,7 @@ fn handleClient(fd: i32) void {
     }
 
     var off: usize = 0;
-    while (true) {
+    while (off < conn.len) {
         const view = conn.buf[off..conn.len];
         const head = http.parse(view) orelse break;
         const total = head.len + head.body_len;
@@ -386,13 +400,13 @@ fn handleConn(cfd: i32) void {
     var len: usize = 0;
 
     while (true) {
-        var head = http.parse(buf[0..len]);
+        var head = if (len == 0) null else http.parse(buf[0..len]);
         while (head == null or len < head.?.len + head.?.body_len) {
             if (len == buf.len) return;
             const r = readSome(cfd, buf[len..]);
             if (r == 0) return;
             len += r;
-            head = http.parse(buf[0..len]);
+            if (head == null) head = http.parse(buf[0..len]);
         }
         const total = head.?.len + head.?.body_len;
 

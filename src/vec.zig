@@ -219,6 +219,24 @@ pub inline fn dist8(block: *const Block, qp: *const Query) I32x8 {
     return acc;
 }
 
+// Track one winner per SIMD lane, reducing only once for the entire group.
+pub fn nearestKey(blocks: []const Block, qp: *const Query) u64 {
+    const Ids = @Vector(BLOCK, u32);
+    const pad: Ids = @splat(PAD_ID);
+    var distances: I32x8 = @splat(MAX_DIST);
+    var ids = pad;
+    for (blocks) |*block| {
+        const candidates: Ids = block.id;
+        const d = @select(i32, candidates == pad, @as(I32x8, @splat(MAX_DIST)), dist8(block, qp));
+        const next = @select(u32, d == distances, @min(ids, candidates), candidates);
+        ids = @select(u32, d <= distances, next, ids);
+        distances = @min(d, distances);
+    }
+    const best = @reduce(.Min, distances);
+    const id = @reduce(.Min, @select(u32, distances == @as(I32x8, @splat(best)), ids, pad));
+    return if (id == PAD_ID) EMPTY_KEY else makeKey(best, id);
+}
+
 pub inline fn lowerBound8(bounds: *const Bounds8, qp: *const Query) I32x8 {
     var acc: I32x8 = @splat(0);
     const zero: I16x16 = @splat(0);
@@ -256,6 +274,17 @@ pub fn packBlock(vecs: *const [BLOCK]Vec, ids: *const [BLOCK]u32) Block {
     return b;
 }
 
+// Fixed-size compare/exchanges avoid a data-dependent shift for each insertion.
+inline fn insertKey(comptime n: usize, keys: *[n]u64, key: u64) void {
+    if (key >= keys[n - 1]) return;
+    var carry = key;
+    inline for (keys) |*slot| {
+        const prev = slot.*;
+        slot.* = @min(prev, carry);
+        carry = @max(prev, carry);
+    }
+}
+
 pub const Top5 = struct {
     key: [K]u64 = @splat(EMPTY_KEY),
 
@@ -264,10 +293,7 @@ pub const Top5 = struct {
     }
 
     pub inline fn consider(self: *Top5, key: u64) void {
-        if (key >= self.key[K - 1]) return;
-        var j: usize = K - 1;
-        while (j > 0 and self.key[j - 1] > key) : (j -= 1) self.key[j] = self.key[j - 1];
-        self.key[j] = key;
+        insertKey(K, &self.key, key);
     }
 
     pub fn fraudCount(self: *const Top5) u8 {
@@ -281,10 +307,7 @@ pub const Top3 = struct {
     key: [3]u64 = @splat(EMPTY_KEY),
 
     pub inline fn consider(self: *Top3, key: u64) void {
-        if (key >= self.key[2]) return;
-        var j: usize = 2;
-        while (j > 0 and self.key[j - 1] > key) : (j -= 1) self.key[j] = self.key[j - 1];
-        self.key[j] = key;
+        insertKey(3, &self.key, key);
     }
 
     pub inline fn below(self: *const Top3, limit: u64) u32 {
@@ -413,4 +436,42 @@ test "quantize legit example vector" {
     try std.testing.expectEqual(@as(i16, 0), v[11]);
     try std.testing.expectEqual(@as(i16, 1500), v[12]);
     try std.testing.expectEqual(@as(i16, 60), v[13]);
+}
+
+test "nearestKey skips padding and breaks ties within and across lanes by id" {
+    const query = packQuery(&@as(Vec, @splat(0)));
+    var points: [BLOCK]Vec = @splat(@splat(0));
+    points[0][0] = 10;
+    points[1][1] = 10;
+    var ids: [BLOCK]u32 = @splat(PAD_ID);
+    const empty = packBlock(&points, &ids);
+    try std.testing.expectEqual(EMPTY_KEY, nearestKey(&.{}, &query));
+    try std.testing.expectEqual(EMPTY_KEY, nearestKey(&.{empty}, &query));
+
+    ids[0] = 10;
+    ids[1] = 4;
+    const first = packBlock(&points, &ids);
+    ids[0] = 2;
+    ids[1] = 7;
+    const second = packBlock(&points, &ids);
+    try std.testing.expectEqual(makeKey(100, 4), nearestKey(&.{first}, &query));
+    try std.testing.expectEqual(makeKey(100, 2), nearestKey(&.{ first, second }, &query));
+    try std.testing.expectEqual(makeKey(100, 2), nearestKey(&.{ second, first }, &query));
+}
+
+test "fixed-size rankings match sorted prefixes after every insertion" {
+    var top3 = Top3{};
+    var top5 = Top5{};
+    var keys: [64]u64 = @splat(EMPTY_KEY);
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+    for (0..keys.len) |i| {
+        const key = makeKey(rng.intRangeAtMost(i32, 0, 4), rng.intRangeAtMost(u32, 0, 15));
+        top3.consider(key);
+        top5.consider(key);
+        keys[i] = key;
+        std.mem.sort(u64, &keys, {}, std.sort.asc(u64));
+        try std.testing.expectEqualSlices(u64, keys[0..3], &top3.key);
+        try std.testing.expectEqualSlices(u64, keys[0..K], &top5.key);
+    }
 }
