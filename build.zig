@@ -65,7 +65,7 @@ pub fn build(b: *std.Build) void {
     bench_step.dependOn(&b.addInstallArtifact(bench, .{}).step);
 
     const test_step = b.step("test", "Run unit tests");
-    for ([_][]const u8{ "src/vec.zig", "src/index.zig", "src/knn.zig", "src/json.zig" }) |path| {
+    for ([_][]const u8{ "src/vec.zig", "src/index.zig", "src/knn.zig", "src/json.zig", "src/http.zig", "src/preprocessor.zig" }) |path| {
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(path),
             .target = host_target,

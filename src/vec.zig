@@ -1,4 +1,3 @@
-
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -45,7 +44,7 @@ fn q(v: f64) i16 {
 }
 
 pub fn buildVector(f: Fields) Vec {
-    var out: Vec = [_]i16{0} ** LANES;
+    var out: Vec = @splat(0);
     out[0] = q(f.amount / MAX_AMOUNT);
     out[1] = q(f.installments / MAX_INSTALLMENTS);
     out[2] = q((f.amount / f.avg_amount) / AMOUNT_VS_AVG_RATIO);
@@ -71,17 +70,20 @@ pub fn buildVector(f: Fields) Vec {
 const SCALE_I: i16 = 10000;
 
 pub fn mccRisk(code: []const u8) f64 {
-    const table = [_]struct { c: []const u8, r: f64 }{
-        .{ .c = "5411", .r = 0.15 }, .{ .c = "5812", .r = 0.30 },
-        .{ .c = "5912", .r = 0.20 }, .{ .c = "5944", .r = 0.45 },
-        .{ .c = "7801", .r = 0.80 }, .{ .c = "7802", .r = 0.75 },
-        .{ .c = "7995", .r = 0.85 }, .{ .c = "4511", .r = 0.35 },
-        .{ .c = "5311", .r = 0.25 }, .{ .c = "5999", .r = 0.50 },
+    if (code.len != 4) return 0.5;
+    return switch (std.mem.readInt(u32, code[0..4], .big)) {
+        std.mem.readInt(u32, "5411", .big) => 0.15,
+        std.mem.readInt(u32, "5812", .big) => 0.30,
+        std.mem.readInt(u32, "5912", .big) => 0.20,
+        std.mem.readInt(u32, "5944", .big) => 0.45,
+        std.mem.readInt(u32, "7801", .big) => 0.80,
+        std.mem.readInt(u32, "7802", .big) => 0.75,
+        std.mem.readInt(u32, "7995", .big) => 0.85,
+        std.mem.readInt(u32, "4511", .big) => 0.35,
+        std.mem.readInt(u32, "5311", .big) => 0.25,
+        std.mem.readInt(u32, "5999", .big) => 0.50,
+        else => 0.5,
     };
-    for (table) |e| {
-        if (std.mem.eql(u8, e.c, code)) return e.r;
-    }
-    return 0.5;
 }
 
 pub fn dayOfWeek(year: i32, month: u8, day: u8) u8 {
@@ -94,7 +96,6 @@ pub fn dayOfWeek(year: i32, month: u8, day: u8) u8 {
 }
 
 pub fn tsToEpoch(s: []const u8) i64 {
-
     const y = parseInt(s[0..4]);
     const mo = parseInt(s[5..7]);
     const d = parseInt(s[8..10]);
@@ -121,44 +122,85 @@ fn daysFromCivil(y_in: i64, m: i64, d: i64) i64 {
     return era * 146097 + doe - 719468;
 }
 
-pub inline fn sqsum16(d: @Vector(LANES, i16)) i64 {
+pub inline fn madd(d: I16x16) I32x8 {
     if (comptime use_asm) {
-        const prod: @Vector(8, i32) = asm ("vpmaddwd %[in], %[in], %[out]"
-            : [out] "=x" (-> @Vector(8, i32)),
+        return asm ("vpmaddwd %[in], %[in], %[out]"
+            : [out] "=x" (-> I32x8),
             : [in] "x" (d),
         );
-        return @reduce(.Add, @as(@Vector(8, i64), prod));
     }
-    const w: @Vector(LANES, i32) = d;
-    const sq: @Vector(LANES, i32) = w * w;
-    return @reduce(.Add, @as(@Vector(LANES, i64), sq));
+    const w: @Vector(2 * BLOCK, i32) = d;
+    const sq = w *% w;
+    const even = @shuffle(i32, sq, undefined, [BLOCK]i32{ 0, 2, 4, 6, 8, 10, 12, 14 });
+    const odd = @shuffle(i32, sq, undefined, [BLOCK]i32{ 1, 3, 5, 7, 9, 11, 13, 15 });
+    return even +% odd;
 }
 
 pub inline fn sqdist(a: *const Vec, b: *const Vec) i64 {
-    const va: @Vector(LANES, i16) = a.*;
-    const vb: @Vector(LANES, i16) = b.*;
-    return sqsum16(va -% vb);
+    const va: I16x16 = a.*;
+    const vb: I16x16 = b.*;
+    return @reduce(.Add, madd(va -% vb));
 }
 
 pub const BLOCK: usize = 8;
 pub const PAIRS: usize = 7;
 pub const I32x8 = @Vector(BLOCK, i32);
 pub const I16x16 = @Vector(2 * BLOCK, i16);
+pub const Query = [PAIRS]I32x8;
+
+pub const PAD_ID: u32 = 0xFFFFFFFF;
+pub const EMPTY_KEY: u64 = std.math.maxInt(u64);
+pub const MAX_DIST: i32 = std.math.maxInt(i32);
 
 pub const Block = extern struct {
-    pair: [PAIRS]I32x8,
+    pair: [PAIRS][2 * BLOCK]i16 align(64),
+    id: [BLOCK]u32,
+};
+
+pub const Bounds8 = extern struct {
+    mn: [PAIRS][2 * BLOCK]i16 align(64),
+    mx: [PAIRS][2 * BLOCK]i16,
+    count: [2][BLOCK]u8,
+    has: [2]u8,
+
+    pub fn set(self: *Bounds8, lane: usize, mn: *const Vec, mx: *const Vec, legit: usize, frauds: usize) void {
+        inline for (0..PAIRS) |p| {
+            self.mn[p][2 * lane] = mn[2 * p];
+            self.mn[p][2 * lane + 1] = mn[2 * p + 1];
+            self.mx[p][2 * lane] = mx[2 * p];
+            self.mx[p][2 * lane + 1] = mx[2 * p + 1];
+        }
+        const bit = @as(u8, 1) << @intCast(lane);
+        self.count[0][lane] = @intCast(@min(legit, 255));
+        self.count[1][lane] = @intCast(@min(frauds, 255));
+        if (legit != 0) self.has[0] |= bit;
+        if (frauds != 0) self.has[1] |= bit;
+    }
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Block) == PAIRS * @sizeOf(I32x8));
+    std.debug.assert(@sizeOf(Block) == 256);
+    std.debug.assert(@sizeOf(Bounds8) == 512);
 }
 
 const has_avx2 = builtin.cpu.arch == .x86_64 and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
-const use_asm = has_avx2 and builtin.mode != .Debug;
+const use_asm = has_avx2 and builtin.mode != .debug;
 
-pub inline fn packQueryPairs(query: *const Vec) [PAIRS]I32x8 {
-    var qp: [PAIRS]I32x8 = undefined;
+pub inline fn refId(orig: u32, label: u8) u32 {
+    return (orig << 1) | label;
+}
+
+pub inline fn makeKey(dist: i32, id: u32) u64 {
+    return (@as(u64, @as(u32, @bitCast(dist))) << 32) | id;
+}
+
+pub inline fn keyDist(key: u64) i32 {
+    return @intCast(@min(key >> 32, MAX_DIST));
+}
+
+pub inline fn packQuery(query: *const Vec) Query {
+    var qp: Query = undefined;
     inline for (0..PAIRS) |p| {
         const lo: u32 = @as(u16, @bitCast(query[2 * p]));
         const hi: u32 = @as(u16, @bitCast(query[2 * p + 1]));
@@ -168,157 +210,191 @@ pub inline fn packQueryPairs(query: *const Vec) [PAIRS]I32x8 {
     return qp;
 }
 
-pub inline fn dist8(block: *const Block, qp: *const [PAIRS]I32x8) I32x8 {
-    if (comptime use_asm) {
-        var acc: I32x8 = @splat(0);
-        inline for (0..PAIRS) |p| {
-            const diff: I16x16 = @as(I16x16, @bitCast(block.pair[p])) -% @as(I16x16, @bitCast(qp[p]));
-            const prod: I32x8 = asm ("vpmaddwd %[in], %[in], %[out]"
-                : [out] "=x" (-> I32x8),
-                : [in] "x" (diff),
-            );
-            acc +%= prod;
-        }
-        return acc;
+pub inline fn dist8(block: *const Block, qp: *const Query) I32x8 {
+    var acc: I32x8 = @splat(0);
+    inline for (0..PAIRS) |p| {
+        const diff: I16x16 = @as(I16x16, block.pair[p]) -% @as(I16x16, @bitCast(qp[p]));
+        acc +%= madd(diff);
     }
-    return dist8Scalar(block, qp);
+    return acc;
 }
 
-fn dist8Scalar(block: *const Block, qp: *const [PAIRS]I32x8) I32x8 {
-    var out: [BLOCK]i32 = [_]i32{0} ** BLOCK;
-    inline for (0..PAIRS) |p| {
-        const vb: I16x16 = @bitCast(block.pair[p]);
-        const qb: I16x16 = @bitCast(qp[p]);
-        const d: [2 * BLOCK]i16 = vb -% qb;
-        for (0..BLOCK) |j| {
-            const dlo: i32 = d[2 * j];
-            const dhi: i32 = d[2 * j + 1];
-            out[j] +%= dlo *% dlo +% dhi *% dhi;
-        }
+// Track one winner per SIMD lane, reducing only once for the entire group.
+pub fn nearestKey(blocks: []const Block, qp: *const Query) u64 {
+    const Ids = @Vector(BLOCK, u32);
+    const pad: Ids = @splat(PAD_ID);
+    var distances: I32x8 = @splat(MAX_DIST);
+    var ids = pad;
+    for (blocks) |*block| {
+        const candidates: Ids = block.id;
+        const d = @select(i32, candidates == pad, @as(I32x8, @splat(MAX_DIST)), dist8(block, qp));
+        const next = @select(u32, d == distances, @min(ids, candidates), candidates);
+        ids = @select(u32, d <= distances, next, ids);
+        distances = @min(d, distances);
     }
-    return out;
+    const best = @reduce(.Min, distances);
+    const id = @reduce(.Min, @select(u32, distances == @as(I32x8, @splat(best)), ids, pad));
+    return if (id == PAD_ID) EMPTY_KEY else makeKey(best, id);
+}
+
+pub inline fn lowerBound8(bounds: *const Bounds8, qp: *const Query) I32x8 {
+    var acc: I32x8 = @splat(0);
+    const zero: I16x16 = @splat(0);
+    inline for (0..PAIRS) |p| {
+        const point: I16x16 = @bitCast(qp[p]);
+        const mn: I16x16 = bounds.mn[p];
+        const mx: I16x16 = bounds.mx[p];
+        acc +%= madd(@max(mn -% point, point -% mx, zero));
+    }
+    return acc;
+}
+
+pub inline fn withinMask(d: I32x8, limit: i32) u8 {
+    return @bitCast(d <= @as(I32x8, @splat(limit)));
 }
 
 pub inline fn unpackLane(block: *const Block, j: usize) Vec {
-    var v: Vec = [_]i16{0} ** LANES;
+    var v: Vec = @splat(0);
     inline for (0..PAIRS) |p| {
-        const lanes: [BLOCK]i32 = block.pair[p];
-        const word: u32 = @bitCast(lanes[j]);
-        v[2 * p] = @bitCast(@as(u16, @truncate(word)));
-        v[2 * p + 1] = @bitCast(@as(u16, @truncate(word >> 16)));
+        v[2 * p] = block.pair[p][2 * j];
+        v[2 * p + 1] = block.pair[p][2 * j + 1];
     }
     return v;
 }
 
-pub fn packBlock(vecs: *const [BLOCK]Vec) Block {
+pub fn packBlock(vecs: *const [BLOCK]Vec, ids: *const [BLOCK]u32) Block {
     var b: Block = undefined;
     inline for (0..PAIRS) |p| {
-        var lane: [BLOCK]i32 = undefined;
         for (0..BLOCK) |j| {
-            const lo: u32 = @as(u16, @bitCast(vecs[j][2 * p]));
-            const hi: u32 = @as(u16, @bitCast(vecs[j][2 * p + 1]));
-            lane[j] = @bitCast(lo | (hi << 16));
+            b.pair[p][2 * j] = vecs[j][2 * p];
+            b.pair[p][2 * j + 1] = vecs[j][2 * p + 1];
         }
-        b.pair[p] = lane;
     }
+    b.id = ids.*;
     return b;
 }
 
-pub inline fn candMask(d: I32x8, worst: i64) u8 {
-    const w: i32 = if (worst > std.math.maxInt(i32)) std.math.maxInt(i32) else @intCast(worst);
-    const wv: I32x8 = @splat(w);
-    const zero: I32x8 = @splat(0);
-    const le: @Vector(BLOCK, bool) = d <= wv;
-    const ov: @Vector(BLOCK, bool) = d < zero;
-    return @as(u8, @bitCast(le)) | @as(u8, @bitCast(ov));
+// Fixed-size compare/exchanges avoid a data-dependent shift for each insertion.
+inline fn insertKey(comptime n: usize, keys: *[n]u64, key: u64) void {
+    if (key >= keys[n - 1]) return;
+    var carry = key;
+    inline for (keys) |*slot| {
+        const prev = slot.*;
+        slot.* = @min(prev, carry);
+        carry = @max(prev, carry);
+    }
 }
 
 pub const Top5 = struct {
-    dist: [K]i64 = [_]i64{std.math.maxInt(i64)} ** K,
-    idx: [K]u32 = [_]u32{std.math.maxInt(u32)} ** K,
-    label: [K]u8 = [_]u8{0} ** K,
-    count: usize = 0,
+    key: [K]u64 = @splat(EMPTY_KEY),
 
-    pub inline fn worst(self: *const Top5) i64 {
-        return self.dist[K - 1];
+    pub inline fn worstDist(self: *const Top5) i32 {
+        return keyDist(self.key[K - 1]);
     }
 
-    pub inline fn consider(self: *Top5, dist: i64, orig: u32, lbl: u8) void {
-
-        if (dist > self.dist[K - 1]) return;
-        if (dist == self.dist[K - 1] and orig >= self.idx[K - 1]) return;
-        var j: usize = K - 1;
-        while (j > 0) {
-            const pd = self.dist[j - 1];
-            if (pd < dist or (pd == dist and self.idx[j - 1] <= orig)) break;
-            self.dist[j] = pd;
-            self.idx[j] = self.idx[j - 1];
-            self.label[j] = self.label[j - 1];
-            j -= 1;
-        }
-        self.dist[j] = dist;
-        self.idx[j] = orig;
-        self.label[j] = lbl;
-        if (self.count < K) self.count += 1;
+    pub inline fn consider(self: *Top5, key: u64) void {
+        insertKey(K, &self.key, key);
     }
 
     pub fn fraudCount(self: *const Top5) u8 {
         var n: u8 = 0;
-        for (0..K) |i| n += self.label[i];
+        for (self.key) |key| n += @intCast(key & @intFromBool(key != EMPTY_KEY));
+        return n;
+    }
+};
+
+pub const Top3 = struct {
+    key: [3]u64 = @splat(EMPTY_KEY),
+
+    pub inline fn consider(self: *Top3, key: u64) void {
+        insertKey(3, &self.key, key);
+    }
+
+    pub inline fn below(self: *const Top3, limit: u64) u32 {
+        var n: u32 = 0;
+        for (self.key) |key| n += @intFromBool(key < limit);
         return n;
     }
 };
 
 test "sqdist + Top5 tie-break by lower index" {
-    var a: Vec = [_]i16{0} ** LANES;
-    var b: Vec = [_]i16{0} ** LANES;
+    var a: Vec = @splat(0);
+    var b: Vec = @splat(0);
     a[0] = 10000;
     b[0] = 9997;
     try std.testing.expectEqual(@as(i64, 9), sqdist(&a, &b));
 
     var top = Top5{};
-
-    top.consider(100, 7, 1);
-    top.consider(100, 3, 0);
-    top.consider(50, 9, 1);
-    try std.testing.expectEqual(@as(i64, 50), top.dist[0]);
-    try std.testing.expectEqual(@as(u32, 9), top.idx[0]);
-    try std.testing.expectEqual(@as(i64, 100), top.dist[1]);
-    try std.testing.expectEqual(@as(u32, 3), top.idx[1]);
-    try std.testing.expectEqual(@as(u32, 7), top.idx[2]);
+    top.consider(makeKey(100, refId(7, 1)));
+    top.consider(makeKey(100, refId(3, 0)));
+    top.consider(makeKey(50, refId(9, 1)));
+    try std.testing.expectEqual(makeKey(50, refId(9, 1)), top.key[0]);
+    try std.testing.expectEqual(makeKey(100, refId(3, 0)), top.key[1]);
+    try std.testing.expectEqual(makeKey(100, refId(7, 1)), top.key[2]);
     try std.testing.expectEqual(@as(u8, 2), top.fraudCount());
+    try std.testing.expectEqual(MAX_DIST, top.worstDist());
 }
 
-test "pack/unpack round-trips and dist8 matches sqdist (mod 2^32)" {
+test "pack/unpack round-trips and dist8 matches sqdist" {
     var prng = std.Random.DefaultPrng.init(0xC0FFEE);
     const rng = prng.random();
     var vecs: [BLOCK]Vec = undefined;
+    var ids: [BLOCK]u32 = undefined;
     for (0..BLOCK) |j| {
+        ids[j] = @intCast(j);
         for (0..LANES) |d| {
-            vecs[j][d] = if (d < DIM) @intCast(rng.intRangeAtMost(i32, -10000, 10000)) else 0;
+            vecs[j][d] = if (d < DIM) @intCast(rng.intRangeAtMost(i32, 0, 10000)) else 0;
         }
     }
-    const blk = packBlock(&vecs);
+    const blk = packBlock(&vecs, &ids);
     for (0..BLOCK) |j| {
         try std.testing.expectEqual(vecs[j], unpackLane(&blk, j));
     }
 
-    var qv: Vec = [_]i16{0} ** LANES;
-    for (0..DIM) |d| qv[d] = @intCast(rng.intRangeAtMost(i32, -10000, 10000));
-    const qp = packQueryPairs(&qv);
+    var qv: Vec = @splat(0);
+    for (0..DIM) |d| qv[d] = @intCast(rng.intRangeAtMost(i32, 0, 10000));
+    const qp = packQuery(&qv);
     const d8: [BLOCK]i32 = dist8(&blk, &qp);
     for (0..BLOCK) |j| {
-        const exact = sqdist(&qv, &vecs[j]);
-        try std.testing.expectEqual(@as(i32, @truncate(exact)), d8[j]);
+        try std.testing.expectEqual(sqdist(&qv, &vecs[j]), @as(i64, d8[j]));
     }
+    try std.testing.expect((withinMask(d8, d8[0]) & 1) != 0);
+}
 
-    const worst = sqdist(&qv, &vecs[0]);
-    const mask = candMask(d8, worst);
-    try std.testing.expect((mask & 1) != 0);
+test "lowerBound8 is zero inside the box and exact outside it" {
+    var bounds = std.mem.zeroes(Bounds8);
+    var mn: Vec = @splat(0);
+    var mx: Vec = @splat(0);
+    @memset(mn[0..DIM], 1000);
+    @memset(mx[0..DIM], 2000);
+    bounds.set(3, &mn, &mx, 2, 300);
+    var inside: Vec = @splat(0);
+    @memset(inside[0..DIM], 1500);
+    var outside = inside;
+    outside[0] = 500;
+    outside[13] = 2400;
+    const a: [BLOCK]i32 = lowerBound8(&bounds, &packQuery(&inside));
+    const b: [BLOCK]i32 = lowerBound8(&bounds, &packQuery(&outside));
+    try std.testing.expectEqual(@as(i32, 0), a[3]);
+    try std.testing.expectEqual(@as(i32, 500 * 500 + 400 * 400), b[3]);
+    try std.testing.expectEqual(@as(u8, 8), bounds.has[0]);
+    try std.testing.expectEqual(@as(u8, 255), bounds.count[1][3]);
+}
+
+test "maximum normalized SIMD distance fits a signed lane" {
+    var low: Vec = @splat(0);
+    low[5] = SENTINEL;
+    low[6] = SENTINEL;
+    var high: Vec = @splat(0);
+    @memset(high[0..DIM], SCALE_I);
+    const ids: [BLOCK]u32 = @splat(0);
+    const block = packBlock(&@as([BLOCK]Vec, @splat(high)), &ids);
+    const distances: [BLOCK]i32 = dist8(&block, &packQuery(&low));
+    for (distances) |d| try std.testing.expectEqual(@as(i32, 2_000_000_000), d);
+    try std.testing.expectEqual(sqdist(&low, &high), distances[0]);
 }
 
 test "dayOfWeek matches generator" {
-
     try std.testing.expectEqual(@as(u8, 2), dayOfWeek(2026, 3, 11));
 }
 
@@ -329,7 +405,6 @@ test "tsToEpoch diff in minutes" {
 }
 
 test "quantize legit example vector" {
-
     const v = buildVector(.{
         .amount = 41.12,
         .installments = 2,
@@ -361,4 +436,42 @@ test "quantize legit example vector" {
     try std.testing.expectEqual(@as(i16, 0), v[11]);
     try std.testing.expectEqual(@as(i16, 1500), v[12]);
     try std.testing.expectEqual(@as(i16, 60), v[13]);
+}
+
+test "nearestKey skips padding and breaks ties within and across lanes by id" {
+    const query = packQuery(&@as(Vec, @splat(0)));
+    var points: [BLOCK]Vec = @splat(@splat(0));
+    points[0][0] = 10;
+    points[1][1] = 10;
+    var ids: [BLOCK]u32 = @splat(PAD_ID);
+    const empty = packBlock(&points, &ids);
+    try std.testing.expectEqual(EMPTY_KEY, nearestKey(&.{}, &query));
+    try std.testing.expectEqual(EMPTY_KEY, nearestKey(&.{empty}, &query));
+
+    ids[0] = 10;
+    ids[1] = 4;
+    const first = packBlock(&points, &ids);
+    ids[0] = 2;
+    ids[1] = 7;
+    const second = packBlock(&points, &ids);
+    try std.testing.expectEqual(makeKey(100, 4), nearestKey(&.{first}, &query));
+    try std.testing.expectEqual(makeKey(100, 2), nearestKey(&.{ first, second }, &query));
+    try std.testing.expectEqual(makeKey(100, 2), nearestKey(&.{ second, first }, &query));
+}
+
+test "fixed-size rankings match sorted prefixes after every insertion" {
+    var top3 = Top3{};
+    var top5 = Top5{};
+    var keys: [64]u64 = @splat(EMPTY_KEY);
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+    for (0..keys.len) |i| {
+        const key = makeKey(rng.intRangeAtMost(i32, 0, 4), rng.intRangeAtMost(u32, 0, 15));
+        top3.consider(key);
+        top5.consider(key);
+        keys[i] = key;
+        std.mem.sort(u64, &keys, {}, std.sort.asc(u64));
+        try std.testing.expectEqualSlices(u64, keys[0..3], &top3.key);
+        try std.testing.expectEqualSlices(u64, keys[0..K], &top5.key);
+    }
 }

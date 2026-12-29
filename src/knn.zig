@@ -1,4 +1,3 @@
-
 const std = @import("std");
 const vec = @import("vec.zig");
 const index = @import("index.zig");
@@ -6,249 +5,410 @@ const index = @import("index.zig");
 pub const Vec = vec.Vec;
 pub const Index = index.Index;
 pub const Top5 = vec.Top5;
+const Top3 = vec.Top3;
 const Block = vec.Block;
-const PAIRS = vec.PAIRS;
-const I32x8 = vec.I32x8;
+const Query = vec.Query;
+const Group = index.Group;
 
 pub const MAX_NPROBE: usize = 256;
-pub const MAX_K: usize = 16384;
-pub const MAX_SEED: usize = 64;
-pub const REPAIR_CAND_LIMIT: usize = 2048;
+pub const MAX_SEED: usize = 16;
+const CAND_LIMIT: usize = 2048;
 
-pub const CONFIDENT_DIST: i64 = 1400 * 1400;
-
-pub const DEFAULT_REPAIR_BLOCK_BUDGET: usize = 4096;
+pub const DEFAULT_REPAIR_BLOCK_BUDGET: usize = 16384;
 pub var repair_block_budget: usize = DEFAULT_REPAIR_BLOCK_BUDGET;
 
-const PREFETCH_AHEAD: usize = 2;
-const PREFETCH_OPTS = std.builtin.PrefetchOptions{ .rw = .read, .locality = 1, .cache = .data };
+pub const Stats = struct {
+    queries: u64 = 0,
+    centroid_blocks: u64 = 0,
+    leaf_bounds: u64 = 0,
+    seed_blocks: u64 = 0,
+    sweeps: u64 = 0,
+    box_bounds: u64 = 0,
+    repair_clusters: u64 = 0,
+    repair_blocks: u64 = 0,
+    flips: u64 = 0,
+    truncated: u64 = 0,
+    max_repair_blocks: u64 = 0,
+};
 
-const Cand = struct { lb: i64, c: u32 };
+const stats_enabled = @hasDecl(@import("root"), "knn_stats");
+pub var stats: Stats = .{};
 
-const SENTINEL_ORIG: u32 = 0xFFFFFFFF;
+inline fn tally(comptime field: []const u8, n: usize) void {
+    if (stats_enabled) @field(stats, field) += n;
+}
 
-inline fn scanBlocks(idx: *const Index, q: *const Vec, qp: *const [PAIRS]I32x8, bstart: u32, bend: u32, top: *Top5) void {
-    var b: usize = bstart;
-    while (b < bend) : (b += 1) {
-        if (b + PREFETCH_AHEAD < bend) @prefetch(&idx.vector_blocks[b + PREFETCH_AHEAD], PREFETCH_OPTS);
-        const d8 = vec.dist8(&idx.vector_blocks[b], qp);
-        var mask = vec.candMask(d8, top.dist[vec.K - 1]);
-        if (mask == 0) continue;
-        const base = b * vec.BLOCK;
+const CACHE_LINE: usize = 64;
+const PREFETCH = std.builtin.PrefetchOptions{ .rw = .read, .locality = 3, .cache = .data };
+
+inline fn prefetchBytes(ptr: [*]const u8, len: usize) void {
+    var off: usize = 0;
+    while (off < len) : (off += CACHE_LINE) @prefetch(ptr + off, PREFETCH);
+}
+
+inline fn leafKey(lb: i32, start: usize, len: usize) u64 {
+    return vec.makeKey(lb, @intCast((start << 3) | (len - 1)));
+}
+
+inline fn leafStart(key: u64) usize {
+    return @as(u32, @truncate(key)) >> 3;
+}
+
+inline fn leafLen(key: u64) usize {
+    return (key & 7) + 1;
+}
+
+inline fn prefetchLeaf(idx: *const Index, key: u64) void {
+    prefetchBytes(@ptrCast(&idx.blocks[leafStart(key)]), leafLen(key) * @sizeOf(Block));
+}
+
+inline fn prefetchBounds(idx: *const Index, c: u32) void {
+    const first = idx.leaf_off[c];
+    const count: usize = @min(idx.leaf_off[c + 1] - first, 2);
+    if (count != 0) prefetchBytes(@ptrCast(&idx.leaves[first]), count * @sizeOf(vec.Bounds8));
+}
+
+fn sortKeys(keys: []u64) void {
+    if (keys.len <= 24) {
+        std.sort.insertion(u64, keys, {}, std.sort.asc(u64));
+    } else {
+        std.sort.pdq(u64, keys, {}, std.sort.asc(u64));
+    }
+}
+
+inline fn scanRange(blocks: []const Block, qp: *const Query, start: usize, end: usize, top: *Top5) void {
+    for (blocks[start..end]) |*block| {
+        const d8 = vec.dist8(block, qp);
+        var mask = vec.withinMask(d8, top.worstDist());
         while (mask != 0) {
             const lane: usize = @ctz(mask);
             mask &= mask - 1;
-            const o = idx.orig[base + lane];
-            if (o == SENTINEL_ORIG) continue;
-            const exact = vec.sqdist(q, &vec.unpackLane(&idx.vector_blocks[b], lane));
-            const worst = top.dist[vec.K - 1];
-            if (exact < worst or (exact == worst and o < top.idx[vec.K - 1])) {
-                top.consider(exact, o, idx.labels[base + lane]);
+            const id = block.id[lane];
+            if (id == vec.PAD_ID) continue;
+            top.consider(vec.makeKey(@as([vec.BLOCK]i32, d8)[lane], id));
+        }
+    }
+}
+
+fn collectLeaves(idx: *const Index, qp: *const Query, c: u32, classes: u2, limit: i32, out: *[index.max_leaves]u64) usize {
+    const start: usize = idx.block_off[c];
+    const end: usize = idx.block_off[c + 1];
+    var n: usize = 0;
+    for (idx.leaves[idx.leaf_off[c]..idx.leaf_off[c + 1]], 0..) |*bounds, i| {
+        const has = (if (classes & 1 != 0) bounds.has[0] else 0) | (if (classes & 2 != 0) bounds.has[1] else 0);
+        if (has == 0) continue;
+        tally("leaf_bounds", 1);
+        const lb = vec.lowerBound8(bounds, qp);
+        var mask = vec.withinMask(lb, limit) & has;
+        while (mask != 0) {
+            const lane: usize = @ctz(mask);
+            mask &= mask - 1;
+            const first = start + (i * vec.BLOCK + lane) * index.leaf_blocks;
+            out[n] = leafKey(@as([vec.BLOCK]i32, lb)[lane], first, @min(index.leaf_blocks, end - first));
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn scanCluster(idx: *const Index, qp: *const Query, c: u32, top: *Top5) void {
+    var keys: [index.max_leaves]u64 = undefined;
+    var n = collectLeaves(idx, qp, c, 3, top.worstDist(), &keys);
+    if (n == 0) return;
+    if (top.key[vec.K - 1] == vec.EMPTY_KEY) {
+        // Seed the cutoff with the nearest leaf. Leaf keys include their
+        // block offset, so only this exact leaf is excluded on distance ties.
+        const nearest = std.mem.min(u64, keys[0..n]);
+        tally("seed_blocks", leafLen(nearest));
+        scanRange(idx.blocks, qp, leafStart(nearest), leafStart(nearest) + leafLen(nearest), top);
+        const worst = top.worstDist();
+        var kept: usize = 0;
+        for (keys[0..n]) |key| {
+            keys[kept] = key;
+            kept += @intFromBool(key != nearest and vec.keyDist(key) <= worst);
+        }
+        n = kept;
+    }
+    // Keep spatial order. The cutoff can only shrink as we scan.
+    for (keys[0..n], 0..) |key, i| {
+        if (i + 1 < n and vec.keyDist(keys[i + 1]) <= top.worstDist()) prefetchLeaf(idx, keys[i + 1]);
+        if (vec.keyDist(key) > top.worstDist()) continue;
+        tally("seed_blocks", leafLen(key));
+        scanRange(idx.blocks, qp, leafStart(key), leafStart(key) + leafLen(key), top);
+    }
+}
+
+fn selectClusters(blocks: []const Block, qp: *const Query, out: []u64) usize {
+    tally("centroid_blocks", blocks.len);
+    if (out.len == 1) {
+        out[0] = vec.nearestKey(blocks, qp);
+        return @intFromBool(out[0] != vec.EMPTY_KEY);
+    }
+    @memset(out, vec.EMPTY_KEY);
+    const last = out.len - 1;
+    for (blocks) |*block| {
+        const d8 = vec.dist8(block, qp);
+        var mask = vec.withinMask(d8, vec.keyDist(out[last]));
+        while (mask != 0) {
+            const lane: usize = @ctz(mask);
+            mask &= mask - 1;
+            const id = block.id[lane];
+            if (id == vec.PAD_ID) continue;
+            const key = vec.makeKey(@as([vec.BLOCK]i32, d8)[lane], id);
+            if (key >= out[last]) continue;
+            var j = last;
+            while (j > 0 and out[j - 1] > key) : (j -= 1) out[j] = out[j - 1];
+            out[j] = key;
+        }
+    }
+    var found: usize = 0;
+    for (out) |key| found += @intFromBool(key != vec.EMPTY_KEY);
+    return found;
+}
+
+inline fn classBound(limit: u64, best: *const Top3) i32 {
+    return vec.keyDist(@min(limit, best.key[2]));
+}
+
+fn scanClass(idx: *const Index, qp: *const Query, c: u32, class: u1, limit: u64, best: *Top3, budget: *usize) void {
+    var keys: [index.max_leaves]u64 = undefined;
+    const n = collectLeaves(idx, qp, c, @as(u2, 1) << class, classBound(limit, best), &keys);
+    if (n != 0) prefetchLeaf(idx, keys[0]);
+    for (keys[0..n], 0..) |leaf, i| {
+        if (i + 1 < n) prefetchLeaf(idx, keys[i + 1]);
+        if (vec.keyDist(leaf) > classBound(limit, best)) continue;
+        if (budget.* < leafLen(leaf)) {
+            budget.* = 0;
+            return;
+        }
+        budget.* -= leafLen(leaf);
+        tally("repair_blocks", leafLen(leaf));
+        for (idx.blocks[leafStart(leaf)..][0..leafLen(leaf)]) |*block| {
+            const d8 = vec.dist8(block, qp);
+            var mask = vec.withinMask(d8, classBound(limit, best));
+            while (mask != 0) {
+                const lane: usize = @ctz(mask);
+                mask &= mask - 1;
+                const id = block.id[lane];
+                if (id == vec.PAD_ID or id & 1 != class) continue;
+                const key = vec.makeKey(@as([vec.BLOCK]i32, d8)[lane], id);
+                if (key < limit) best.consider(key);
             }
         }
     }
 }
 
-inline fn insertSeed(pd: []i64, pc: []u32, nsel: usize, d: i64, ci: u32) void {
-    if (d >= pd[nsel - 1]) return;
-    var j: usize = nsel - 1;
-    while (j > 0 and pd[j - 1] > d) : (j -= 1) {
-        pd[j] = pd[j - 1];
-        pc[j] = pc[j - 1];
-    }
-    pd[j] = d;
-    pc[j] = ci;
-}
-
-inline fn selectClusters(idx: *const Index, q: *const Vec, qp: *const [PAIRS]I32x8, nsel: usize, pd: []i64, pc: []u32, cdist2: ?[]i32) void {
-    for (0..nsel) |i| pd[i] = std.math.maxInt(i64);
-    const nblocks = idx.k / vec.BLOCK;
-    var b: usize = 0;
-    while (b < nblocks) : (b += 1) {
-        if (b + PREFETCH_AHEAD < nblocks) @prefetch(&idx.centroid_blocks[b + PREFETCH_AHEAD], PREFETCH_OPTS);
-        const d8 = vec.dist8(&idx.centroid_blocks[b], qp);
-        const base = b * vec.BLOCK;
-        if (cdist2) |cd| {
-            const arr: [vec.BLOCK]i32 = d8;
-            for (0..vec.BLOCK) |lane| cd[base + lane] = arr[lane];
-        }
-        var mask = vec.candMask(d8, pd[nsel - 1]);
-        if (mask == 0) continue;
-        while (mask != 0) {
-            const lane: usize = @ctz(mask);
-            mask &= mask - 1;
-            const ci = base + lane;
-            const exact = vec.sqdist(q, &idx.centroids[ci]);
-            insertSeed(pd, pc, nsel, exact, @intCast(ci));
-        }
-    }
-}
-
-pub fn searchExact(idx: *const Index, q: *const Vec, seed: usize) Top5 {
-    const nseed = @min(seed, @min(MAX_SEED, idx.k));
-    const qp = vec.packQueryPairs(q);
-
-    const have_radius = idx.cluster_radius.len == idx.k;
-    var cdist2: [MAX_K]i32 = undefined;
-
-    var pd: [MAX_SEED]i64 = undefined;
-    var pc: [MAX_SEED]u32 = undefined;
-    selectClusters(idx, q, &qp, nseed, &pd, &pc, if (have_radius) cdist2[0..idx.k] else null);
-
-    var top = Top5{};
-    var scanned = std.mem.zeroes([MAX_K / 64]u64);
-    for (0..nseed) |i| {
-        const c = pc[i];
-        scanBlocks(idx, q, &qp, idx.block_off[c], idx.block_off[c + 1], &top);
-        scanned[c >> 6] |= @as(u64, 1) << @intCast(c & 63);
-    }
-
-    const fc = top.fraudCount();
-    if ((fc == 0 or fc == vec.K) and top.worst() <= CONFIDENT_DIST) return top;
-
-    const have_stats = idx.cluster_frauds.len == idx.k;
-    const sqrt_worst: f64 = if (have_radius) @sqrt(@as(f64, @floatFromInt(top.worst()))) else 0;
-    var cand: [REPAIR_CAND_LIMIT]Cand = undefined;
-    var ncand: usize = 0;
-    var all_legit = true;
-    var all_fraud = true;
-    for (0..idx.k) |c| {
-        if ((scanned[c >> 6] >> @intCast(c & 63)) & 1 != 0) continue;
-        if (idx.block_off[c + 1] == idx.block_off[c]) continue;
-        if (have_radius) {
-            const cd = cdist2[c];
-            if (cd >= 0) {
-                const t = sqrt_worst + @as(f64, @floatFromInt(idx.cluster_radius[c]));
-                if (@as(f64, @floatFromInt(cd)) >= t * t) continue;
+fn refineClass(
+    idx: *const Index,
+    qp: *const Query,
+    own: *const Group,
+    seeds: []const u64,
+    class: u1,
+    limit: u64,
+    best: *Top3,
+    budget: *usize,
+) void {
+    const need = 3 - best.below(limit);
+    const reach = vec.keyDist(limit);
+    const group = if (own.ids.len != 0 and reach < index.category_gap_sq) own else &idx.all;
+    var cand: [CAND_LIMIT]u64 = undefined;
+    var n: usize = 0;
+    var available: u32 = 0;
+    tally("sweeps", 1);
+    for (group.regions, 0..) |*region, r| {
+        const occupied = region.has[class];
+        if (occupied == 0) continue;
+        tally("box_bounds", 1);
+        var near = vec.withinMask(vec.lowerBound8(region, qp), reach) & occupied;
+        while (near != 0) {
+            const i = r * vec.BLOCK + @ctz(near);
+            near &= near - 1;
+            const box = &group.boxes[i];
+            tally("box_bounds", 1);
+            const lb = vec.lowerBound8(box, qp);
+            var mask = vec.withinMask(lb, reach) & box.has[class];
+            next: while (mask != 0) {
+                const lane: usize = @ctz(mask);
+                mask &= mask - 1;
+                const c = group.ids[i * vec.BLOCK + lane];
+                for (seeds) |seed| {
+                    if (@as(u32, @truncate(seed)) == c) continue :next;
+                }
+                available += box.count[class][lane];
+                if (n == CAND_LIMIT) {
+                    tally("truncated", 1);
+                    continue;
+                }
+                cand[n] = vec.makeKey(@as([vec.BLOCK]i32, lb)[lane], c);
+                n += 1;
             }
         }
-        const lb = bboxLowerBound(q, &idx.bbox_min[c], &idx.bbox_max[c]);
-        if (lb >= top.worst()) continue;
-        if (have_stats) {
-            if (idx.cluster_frauds[c] != 0) all_legit = false;
-            if (idx.cluster_frauds[c] != idx.cluster_size[c]) all_fraud = false;
+    }
+    if (available < need) return;
+    sortKeys(cand[0..n]);
+    prefetchBounds(idx, @truncate(cand[0]));
+    for (cand[0..n], 0..) |key, i| {
+        if (vec.keyDist(key) > classBound(limit, best)) break;
+        if (budget.* == 0) {
+            tally("truncated", 1);
+            break;
         }
-        if (ncand < REPAIR_CAND_LIMIT) {
-            cand[ncand] = .{ .lb = lb, .c = @intCast(c) };
-            ncand += 1;
-        }
+        if (i + 1 < n) prefetchBounds(idx, @truncate(cand[i + 1]));
+        const c: u32 = @truncate(key);
+        tally("repair_clusters", 1);
+        scanClass(idx, qp, c, class, limit, best, budget);
     }
-    if (have_stats and ncand != 0) {
-        if (fc <= 2 and all_legit) return top;
-        if (fc >= 3 and all_fraud) return top;
-    }
-    std.sort.pdq(Cand, cand[0..ncand], {}, candLess);
-    var budget: usize = repair_block_budget;
-    for (cand[0..ncand]) |cd| {
-        if (cd.lb >= top.worst()) break;
-        const c0 = idx.block_off[cd.c];
-        const c1 = idx.block_off[cd.c + 1];
-        scanBlocks(idx, q, &qp, c0, c1, &top);
-        const nb: usize = c1 - c0;
-        if (nb >= budget) break;
-        budget -= nb;
-    }
-    return top;
 }
 
-fn candLess(_: void, a: Cand, b: Cand) bool {
-    return a.lb < b.lb;
-}
+pub fn classify(idx: *const Index, q: *const Vec, nseed: usize) u8 {
+    const qp = vec.packQuery(q);
+    const own: *const Group = if (index.category(q)) |key| &idx.groups[key] else &Group{};
+    var seed_buf: [MAX_SEED]u64 = undefined;
+    const want = @max(1, @min(nseed, MAX_SEED));
+    const from = if (own.ids.len >= want) own else &idx.all;
+    const seeds = seed_buf[0..selectClusters(from.centroids, &qp, seed_buf[0..want])];
+    tally("queries", 1);
 
-inline fn bboxLowerBound(q: *const Vec, mn: *const Vec, mx: *const Vec) i64 {
-    const vq: @Vector(vec.LANES, i16) = q.*;
-    const vmn: @Vector(vec.LANES, i16) = mn.*;
-    const vmx: @Vector(vec.LANES, i16) = mx.*;
-    const zero: @Vector(vec.LANES, i16) = @splat(0);
-    const below = @max(vmn -% vq, zero);
-    const above = @max(vq -% vmx, zero);
-    const d: @Vector(vec.LANES, i16) = below +% above;
-    return vec.sqsum16(d);
-}
-
-pub fn search(idx: *const Index, q: *const Vec, nprobe_in: usize) Top5 {
-    const nprobe = @min(nprobe_in, @min(MAX_NPROBE, idx.k));
-    const qp = vec.packQueryPairs(q);
-    var pd: [MAX_NPROBE]i64 = undefined;
-    var pc: [MAX_NPROBE]u32 = undefined;
-    selectClusters(idx, q, &qp, nprobe, &pd, &pc, null);
+    for (seeds) |seed| prefetchBounds(idx, @truncate(seed));
     var top = Top5{};
-    for (0..nprobe) |i| {
-        if (pd[i] == std.math.maxInt(i64)) break;
-        const c = pc[i];
-        scanBlocks(idx, q, &qp, idx.block_off[c], idx.block_off[c + 1], &top);
+    for (seeds) |seed| scanCluster(idx, &qp, @truncate(seed), &top);
+
+    const frauds = top.fraudCount();
+    const winner: u1 = @intFromBool(frauds >= 3);
+    const other = ~winner;
+    var best = [2]Top3{ .{}, .{} };
+    for (top.key) |key| {
+        if (key != vec.EMPTY_KEY) best[key & 1].consider(key);
     }
+    var budget = repair_block_budget;
+    const limit = best[winner].key[2];
+    defer if (stats_enabled) {
+        stats.max_repair_blocks = @max(stats.max_repair_blocks, repair_block_budget - budget);
+    };
+    refineClass(idx, &qp, own, seeds, other, limit, &best[other], &budget);
+    if (best[other].key[2] >= limit) return frauds;
+
+    tally("flips", 1);
+    const challenger = best[other].key[2];
+    refineClass(idx, &qp, own, seeds, winner, challenger, &best[winner], &budget);
+    if (best[winner].key[2] < challenger) return frauds;
+    return if (other == 1) 3 else 2;
+}
+
+pub fn search(idx: *const Index, q: *const Vec, nprobe: usize) Top5 {
+    const qp = vec.packQuery(q);
+    var probe_buf: [MAX_NPROBE]u64 = undefined;
+    const want = @max(1, @min(nprobe, MAX_NPROBE));
+    const probes = probe_buf[0..selectClusters(idx.all.centroids, &qp, probe_buf[0..want])];
+    var top = Top5{};
+    for (probes) |probe| scanCluster(idx, &qp, @truncate(probe), &top);
     return top;
 }
 
 pub fn searchBrute(idx: *const Index, q: *const Vec) Top5 {
     var top = Top5{};
-    const qp = vec.packQueryPairs(q);
-    scanBlocks(idx, q, &qp, 0, @intCast(idx.n_pad / vec.BLOCK), &top);
+    scanRange(idx.blocks, &vec.packQuery(q), 0, idx.blocks.len, &top);
     return top;
 }
 
-pub fn decide(top: *const Top5) struct { approved: bool, fraud_score: f32 } {
-    const frauds = top.fraudCount();
-    const score: f32 = @as(f32, @floatFromInt(frauds)) / @as(f32, vec.K);
-    return .{ .approved = score < 0.6, .fraud_score = score };
-}
+const TestIndex = struct {
+    idx: Index,
 
-test "searchExact equals brute on a tiny index" {
-    const gpa = std.testing.allocator;
-    const k: usize = 8;
-    var centroids: [8]Vec = undefined;
-    for (0..8) |i| {
-        centroids[i] = [_]i16{0} ** vec.LANES;
-        centroids[i][0] = @intCast(i * 1500);
+    fn init(gpa: std.mem.Allocator, rng: std.Random, k: usize, n: usize, grid: i16) !TestIndex {
+        const vectors = try gpa.alloc(Vec, n);
+        const labels = try gpa.alloc(u8, n);
+        const orig = try gpa.alloc(u32, n);
+        const assign = try gpa.alloc(u32, n);
+        const offsets = try gpa.alloc(u32, k + 1);
+        @memset(offsets, 0);
+        for (assign) |*a| {
+            a.* = rng.intRangeLessThan(u32, 0, @intCast(k));
+            offsets[a.* + 1] += 1;
+        }
+        for (1..k + 1) |c| offsets[c] += offsets[c - 1];
+        const cursor = try gpa.dupe(u32, offsets[0..k]);
+        for (assign, 0..) |a, i| {
+            const slot = cursor[a];
+            cursor[a] += 1;
+            vectors[slot] = randomVec(rng, grid);
+            labels[slot] = rng.intRangeAtMost(u8, 0, 1);
+            orig[slot] = @intCast(n - 1 - i);
+        }
+        const centroids = try gpa.alloc(Vec, k);
+        for (centroids) |*c| c.* = randomVec(rng, grid);
+        const packed_index = try index.packClusters(gpa, offsets, vectors, labels, orig);
+        var idx = Index{
+            .n = n,
+            .k = k,
+            .n_pad = packed_index.blocks.len * vec.BLOCK,
+            .centroids = centroids,
+            .block_off = packed_index.block_off,
+            .blocks = packed_index.blocks,
+        };
+        try idx.build(gpa);
+        return .{ .idx = idx };
     }
-    var bmin: [8]Vec = undefined;
-    var bmax: [8]Vec = undefined;
+};
 
-    var vectors = [_]Vec{
-        mk(.{0}), mk(.{100}), mk(.{200}),
-        mk(.{9000}), mk(.{9500}), mk(.{10000}),
-    };
-    var labels = [_]u8{ 0, 0, 1, 1, 1, 1 };
-    var orig = [_]u32{ 0, 1, 2, 3, 4, 5 };
-    var cluster_off = [_]u32{ 0, 3, 6, 6, 6, 6, 6, 6, 6 };
-
-    for (0..8) |c| {
-        bmin[c] = mk(.{0});
-        bmax[c] = mk(.{0});
+fn randomVec(rng: std.Random, grid: i16) Vec {
+    var v: Vec = @splat(0);
+    for (0..vec.DIM) |d| v[d] = rng.intRangeAtMost(i16, 0, grid) * @divTrunc(10000, grid);
+    if (rng.boolean()) {
+        v[5] = vec.SENTINEL;
+        v[6] = vec.SENTINEL;
     }
-    bmin[0] = mk(.{0});
-    bmax[0] = mk(.{200});
-    bmin[1] = mk(.{9000});
-    bmax[1] = mk(.{10000});
-
-    var soa = try index.buildSoA(gpa, k, &centroids, &cluster_off, &vectors, &labels, &orig);
-    defer soa.deinit(gpa);
-
-    const idx = Index{
-        .n = 6,
-        .k = k,
-        .n_pad = soa.n_pad,
-        .centroids = &centroids,
-        .centroid_blocks = soa.centroid_blocks,
-        .bbox_min = &bmin,
-        .bbox_max = &bmax,
-        .block_off = soa.block_off,
-        .vector_blocks = soa.vector_blocks,
-        .labels = soa.labels,
-        .orig = soa.orig,
-    };
-
-    for ([_]Vec{ mk(.{150}), mk(.{9001}), mk(.{5000}), mk(.{0}), mk(.{10000}) }) |query| {
-        const a = searchExact(&idx, &query, 2);
-        const b = searchBrute(&idx, &query);
-        try std.testing.expectEqualSlices(u32, &b.idx, &a.idx);
-        try std.testing.expectEqualSlices(i64, &b.dist, &a.dist);
-    }
-}
-
-fn mk(comptime first: anytype) Vec {
-    var v: Vec = [_]i16{0} ** vec.LANES;
-    v[0] = first[0];
+    for (9..12) |d| v[d] = if (rng.boolean()) 10000 else 0;
     return v;
+}
+
+test "classify matches the brute-force decision, including distance ties" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5EED);
+    const rng = prng.random();
+    const saved = repair_block_budget;
+    defer repair_block_budget = saved;
+    repair_block_budget = std.math.maxInt(usize);
+
+    for ([_]i16{ 2, 5, 100 }) |grid| {
+        for ([_]usize{ 1, 7, 40 }) |k| {
+            const t = try TestIndex.init(gpa, rng, k, 3000, grid);
+            try std.testing.expect(t.idx.groups[0].ids.len != 0);
+            for (0..300) |_| {
+                const query = randomVec(rng, grid);
+                const expected = searchBrute(&t.idx, &query).fraudCount() >= 3;
+                for ([_]usize{ 1, 2, 5 }) |nseed| {
+                    try std.testing.expectEqual(expected, classify(&t.idx, &query, nseed) >= 3);
+                }
+            }
+        }
+    }
+}
+
+test "search with every cluster probed equals brute force" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    const rng = prng.random();
+    const t = try TestIndex.init(gpa, rng, 12, 2000, 4);
+    for (0..200) |_| {
+        const query = randomVec(rng, 4);
+        try std.testing.expectEqual(searchBrute(&t.idx, &query), search(&t.idx, &query, 12));
+    }
+}
+
+test "tiny index with fewer than five references" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const gpa = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(3);
+    const rng = prng.random();
+    const t = try TestIndex.init(gpa, rng, 4, 4, 3);
+    for (0..50) |_| {
+        const query = randomVec(rng, 3);
+        const expected = searchBrute(&t.idx, &query).fraudCount() >= 3;
+        try std.testing.expectEqual(expected, classify(&t.idx, &query, 2) >= 3);
+    }
 }
